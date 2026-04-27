@@ -1,0 +1,570 @@
+```react
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { 
+  initializeApp 
+} from 'firebase/app';
+import { 
+  getAuth, 
+  signInWithCustomToken, 
+  signInAnonymously, 
+  onAuthStateChanged, 
+  signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  onSnapshot, 
+  addDoc, 
+  deleteDoc, 
+  query,
+  timestamp
+} from 'firebase/firestore';
+import { 
+  Mic, 
+  Play, 
+  Pause, 
+  Download, 
+  Trash2, 
+  User, 
+  Settings, 
+  Music, 
+  FileText, 
+  Plus, 
+  ChevronRight, 
+  Save, 
+  LogOut,
+  Sparkles,
+  Volume2,
+  Smile,
+  Type
+} from 'lucide-react';
+
+// --- Firebase Configuration & Initialization ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'many-voice-ai';
+const apiKey = ""; // Provided by environment
+
+// --- Constants & Config ---
+const VOICES = [
+  { id: 'Kore', name: 'Kore', gender: 'Female', desc: 'Professional' },
+  { id: 'Puck', name: 'Puck', gender: 'Male', desc: 'Energetic' },
+  { id: 'Charon', name: 'Charon', gender: 'Male', desc: 'Deep' },
+  { id: 'Fenrir', name: 'Fenrir', gender: 'Male', desc: 'Cinematic' },
+  { id: 'Aoede', name: 'Aoede', gender: 'Female', desc: 'Soft' },
+  { id: 'Zephyr', name: 'Zephyr', gender: 'Non-binary', desc: 'Breezy' }
+];
+
+const EMOTIONS = ['Calm', 'Happy', 'Excited', 'Angry', 'Sad', 'Fearful', 'Whisper'];
+
+// --- Helper Functions ---
+const pcmToWav = (pcmData, sampleRate) => {
+  const buffer = new ArrayBuffer(44 + pcmData.length * 2);
+  const view = new DataView(buffer);
+  const writeString = (offset, string) => {
+    for (let i = 0; i < string.length; i++) {
+      view.setUint8(offset + i, string.charCodeAt(i));
+    }
+  };
+  writeString(0, 'RIFF');
+  view.setUint32(4, 32 + pcmData.length * 2, true);
+  writeString(8, 'WAVE');
+  writeString(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, 'data');
+  view.setUint32(40, pcmData.length * 2, true);
+  let offset = 44;
+  for (let i = 0; i < pcmData.length; i++, offset += 2) {
+    view.setInt16(offset, pcmData[i], true);
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+};
+
+// --- Components ---
+
+const Button = ({ children, onClick, variant = 'primary', icon: Icon, loading, className = "" }) => {
+  const variants = {
+    primary: "bg-indigo-600 hover:bg-indigo-700 text-white shadow-lg shadow-indigo-500/20",
+    secondary: "bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700",
+    outline: "bg-transparent border border-indigo-500/50 text-indigo-400 hover:bg-indigo-500/10",
+    danger: "bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30"
+  };
+
+  return (
+    <button 
+      onClick={onClick}
+      disabled={loading}
+      className={`flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl font-medium transition-all active:scale-95 disabled:opacity-50 disabled:pointer-events-none ${variants[variant]} ${className}`}
+    >
+      {loading ? <div className="w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" /> : Icon && <Icon size={18} />}
+      {children}
+    </button>
+  );
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('home'); // home, dashboard, editor, policy
+  const [script, setScript] = useState("");
+  const [characters, setCharacters] = useState([]);
+  const [dialogueBlocks, setDialogueBlocks] = useState([]);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [projects, setProjects] = useState([]);
+  const [activeProject, setActiveProject] = useState(null);
+  const [audioUrl, setAudioUrl] = useState(null);
+
+  // Auth Initialization
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth error", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // Fetch Projects
+  useEffect(() => {
+    if (!user) return;
+    const q = collection(db, 'artifacts', appId, 'users', user.uid, 'projects');
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setProjects(data);
+    }, (err) => console.error("Firestore error", err));
+    return () => unsubscribe();
+  }, [user]);
+
+  const analyzeStory = async () => {
+    if (!script.trim()) return;
+    setIsAnalyzing(true);
+    
+    const systemPrompt = `Analyze the following story script. 
+    1. Identify all unique characters.
+    2. Break the text into an array of dialogue blocks.
+    3. Each block should have: character (name or "Narrator"), text (the dialogue/content).
+    4. Return valid JSON only. Format: { "characters": ["Name1", "Name2"], "blocks": [{ "character": "Name", "text": "..." }] }`;
+
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: script }] }],
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      });
+
+      const result = await response.json();
+      const parsed = JSON.parse(result.candidates[0].content.parts[0].text);
+      
+      const charMap = parsed.characters.map(name => ({
+        name,
+        voice: VOICES[Math.floor(Math.random() * VOICES.length)].id,
+        emotion: 'Calm',
+        speed: 1.0,
+        pitch: 1.0
+      }));
+
+      setCharacters(charMap);
+      setDialogueBlocks(parsed.blocks);
+      setView('editor');
+    } catch (err) {
+      console.error("Analysis failed", err);
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const generateAudio = async () => {
+    setIsGenerating(true);
+    setAudioUrl(null);
+
+    try {
+      const combinedAudioParts = [];
+      
+      // Process each block with its assigned character voice
+      for (const block of dialogueBlocks) {
+        const charConfig = characters.find(c => c.name === block.character) || { voice: 'Kore', emotion: 'Calm', speed: 1, pitch: 1 };
+        
+        const payload = {
+          model: "gemini-2.5-flash-preview-tts",
+          contents: [{ 
+            parts: [{ text: `Say in a ${charConfig.emotion.toLowerCase()} tone: ${block.text}` }] 
+          }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: charConfig.voice }
+              }
+            }
+          }
+        };
+
+        const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        const result = await response.json();
+        const base64Audio = result.candidates[0].content.parts[0].inlineData.data;
+        const binaryString = atob(base64Audio);
+        const pcmData = new Int16Array(binaryString.length / 2);
+        for (let i = 0; i < pcmData.length; i++) {
+          pcmData[i] = binaryString.charCodeAt(i * 2) | (binaryString.charCodeAt(i * 2 + 1) << 8);
+        }
+        combinedAudioParts.push(pcmData);
+      }
+
+      // Merge PCM buffers
+      const totalLength = combinedAudioParts.reduce((acc, curr) => acc + curr.length, 0);
+      const mergedPcm = new Int16Array(totalLength);
+      let offset = 0;
+      for (const part of combinedAudioParts) {
+        mergedPcm.set(part, offset);
+        offset += part.length;
+      }
+
+      const wavBlob = pcmToWav(mergedPcm, 24000);
+      setAudioUrl(URL.createObjectURL(wavBlob));
+    } catch (err) {
+      console.error("Audio generation failed", err);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const saveProject = async () => {
+    if (!user) return;
+    const projectData = {
+      title: dialogueBlocks[0]?.text.substring(0, 30) + "..." || "Untitled Story",
+      script,
+      characters,
+      dialogueBlocks,
+      updatedAt: new Date().toISOString()
+    };
+
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'projects'), projectData);
+      setView('dashboard');
+    } catch (err) {
+      console.error("Save failed", err);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-200 selection:bg-indigo-500/30 font-sans">
+      {/* Navigation */}
+      <nav className="border-b border-white/5 bg-slate-950/50 backdrop-blur-xl sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between">
+          <div 
+            className="flex items-center gap-2 cursor-pointer group" 
+            onClick={() => setView('home')}
+          >
+            <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-500/20 group-hover:scale-110 transition-transform">
+              <Mic className="text-white" size={20} />
+            </div>
+            <span className="text-xl font-bold tracking-tight text-white">Many Voice <span className="text-indigo-400">AI</span></span>
+          </div>
+
+          <div className="flex items-center gap-4">
+            {user && (
+              <button 
+                onClick={() => setView('dashboard')}
+                className="text-sm font-medium hover:text-indigo-400 transition-colors"
+              >
+                Dashboard
+              </button>
+            )}
+            <div className="h-6 w-px bg-white/10 mx-2" />
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-slate-500 hidden sm:inline">{user?.email || "Anonymous User"}</span>
+              <button 
+                onClick={() => auth.signOut()}
+                className="p-2 rounded-lg hover:bg-white/5 text-slate-400 transition-colors"
+              >
+                <LogOut size={18} />
+              </button>
+            </div>
+          </div>
+        </div>
+      </nav>
+
+      <main className="max-w-7xl mx-auto px-6 py-12">
+        {view === 'home' && (
+          <div className="max-w-3xl mx-auto space-y-12 animate-in fade-in slide-in-from-bottom-4 duration-700">
+            <header className="text-center space-y-4">
+              <h1 className="text-5xl font-black text-white leading-tight">
+                Your Stories, <br />
+                <span className="bg-gradient-to-r from-indigo-400 to-cyan-400 bg-clip-text text-transparent">Brought to Life.</span>
+              </h1>
+              <p className="text-slate-400 text-lg">
+                Paste your script and let our AI automatically detect characters, assign cinematic voices, and generate immersive multi-voice audio.
+              </p>
+            </header>
+
+            <div className="bg-slate-900/50 border border-white/5 rounded-3xl p-6 shadow-2xl backdrop-blur-sm">
+              <textarea 
+                value={script}
+                onChange={(e) => setScript(e.target.value)}
+                placeholder="Once upon a time, there was a narrator.
+Ram said: 'Where are you going?'
+Sita replied: 'I am going to the forest.'"
+                className="w-full h-64 bg-transparent border-none focus:ring-0 text-slate-200 placeholder:text-slate-600 resize-none text-lg leading-relaxed"
+              />
+              <div className="flex justify-between items-center mt-6 pt-6 border-t border-white/5">
+                <div className="flex items-center gap-2 text-slate-500 text-sm">
+                  <Type size={14} />
+                  <span>{script.split(/\s+/).filter(x => x).length} words</span>
+                </div>
+                <Button 
+                  onClick={analyzeStory} 
+                  loading={isAnalyzing} 
+                  icon={Sparkles}
+                >
+                  Analyze & Detect Characters
+                </Button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              {[
+                { icon: Mic, title: "Multi-Voice", desc: "Separate voices for every character automatically." },
+                { icon: Smile, title: "Emotional AI", desc: "Control sadness, anger, joy and excitement." },
+                { icon: Download, title: "Studio Quality", desc: "Export high-fidelity MP3 for your podcasts or videos." }
+              ].map((feature, i) => (
+                <div key={i} className="p-6 rounded-2xl bg-white/5 border border-white/5 hover:border-indigo-500/30 transition-all">
+                  <div className="w-10 h-10 rounded-lg bg-indigo-500/10 flex items-center justify-center mb-4">
+                    <feature.icon className="text-indigo-400" size={20} />
+                  </div>
+                  <h3 className="font-bold text-white mb-2">{feature.title}</h3>
+                  <p className="text-sm text-slate-400 leading-relaxed">{feature.desc}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {view === 'editor' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 animate-in fade-in duration-500">
+            {/* Sidebar: Character Voice Configuration */}
+            <div className="lg:col-span-4 space-y-6">
+              <div className="sticky top-24 space-y-6">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xl font-bold text-white">Characters</h2>
+                  <span className="px-2 py-1 bg-white/5 rounded text-xs text-slate-500">{characters.length} Detected</span>
+                </div>
+
+                <div className="space-y-4">
+                  {characters.map((char, idx) => (
+                    <div key={idx} className="bg-slate-900 border border-white/5 rounded-2xl p-5 hover:border-indigo-500/50 transition-all shadow-xl">
+                      <div className="flex items-center gap-3 mb-4">
+                        <div className="w-8 h-8 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 font-bold text-xs uppercase">
+                          {char.name[0]}
+                        </div>
+                        <span className="font-bold text-white">{char.name}</span>
+                      </div>
+                      
+                      <div className="space-y-4">
+                        <div>
+                          <label className="text-[10px] uppercase tracking-wider text-slate-500 font-bold mb-1 block">Voice Personality</label>
+                          <select 
+                            value={char.voice}
+                            onChange={(e) => {
+                              const newChars = [...characters];
+                              newChars[idx].voice = e.target.value;
+                              setCharacters(newChars);
+                            }}
+                            className="w-full bg-slate-800 border-none rounded-lg text-sm p-2 focus:ring-1 focus:ring-indigo-500"
+                          >
+                            {VOICES.map(v => (
+                              <option key={v.id} value={v.id}>{v.name} ({v.desc})</option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] uppercase tracking-wider text-slate-500 font-bold mb-1 block">Emotion</label>
+                          <div className="flex flex-wrap gap-2">
+                            {EMOTIONS.map(emo => (
+                              <button
+                                key={emo}
+                                onClick={() => {
+                                  const newChars = [...characters];
+                                  newChars[idx].emotion = emo;
+                                  setCharacters(newChars);
+                                }}
+                                className={`px-2 py-1 rounded-md text-[10px] font-bold transition-all ${char.emotion === emo ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}
+                              >
+                                {emo}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="pt-6 border-t border-white/5 flex flex-col gap-3">
+                  <Button onClick={generateAudio} loading={isGenerating} icon={Volume2} className="w-full">
+                    Generate Full Audio
+                  </Button>
+                  <Button onClick={saveProject} variant="outline" icon={Save} className="w-full">
+                    Save Project to Cloud
+                  </Button>
+                </div>
+              </div>
+            </div>
+
+            {/* Main Script & Audio Player */}
+            <div className="lg:col-span-8 space-y-6">
+              {audioUrl && (
+                <div className="bg-indigo-600 rounded-3xl p-6 flex items-center gap-6 shadow-2xl shadow-indigo-500/20 animate-in zoom-in-95">
+                  <div className="flex-1">
+                    <h3 className="text-white font-bold text-lg mb-1">Production Complete</h3>
+                    <p className="text-indigo-100 text-sm">Your multi-voice story is ready for playback.</p>
+                  </div>
+                  <audio src={audioUrl} controls className="h-10 rounded-full" />
+                  <a 
+                    href={audioUrl} 
+                    download="manyvoice_story.wav"
+                    className="p-3 rounded-full bg-white/20 hover:bg-white/30 text-white transition-all"
+                  >
+                    <Download size={20} />
+                  </a>
+                </div>
+              )}
+
+              <div className="bg-slate-900 rounded-3xl border border-white/5 overflow-hidden shadow-2xl">
+                <div className="px-6 py-4 border-b border-white/5 bg-slate-900/50 flex items-center justify-between">
+                  <h3 className="font-bold text-slate-300">Script Preview</h3>
+                  <div className="flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
+                    <span className="text-xs text-slate-500">Characters Identified</span>
+                  </div>
+                </div>
+                <div className="p-8 space-y-8 max-h-[70vh] overflow-y-auto scrollbar-thin scrollbar-thumb-white/10">
+                  {dialogueBlocks.map((block, i) => {
+                    const isNarrator = block.character === "Narrator";
+                    return (
+                      <div key={i} className={`flex gap-4 group ${isNarrator ? 'italic' : ''}`}>
+                        <div className="w-24 shrink-0 text-right">
+                          <span className={`text-[10px] font-black uppercase tracking-widest ${isNarrator ? 'text-slate-500' : 'text-indigo-400'}`}>
+                            {block.character}
+                          </span>
+                        </div>
+                        <div className="flex-1 bg-white/[0.02] group-hover:bg-white/[0.04] p-4 rounded-2xl transition-all border border-white/5 text-lg text-slate-300 leading-relaxed">
+                          {block.text}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {view === 'dashboard' && (
+          <div className="max-w-4xl mx-auto space-y-8 animate-in fade-in duration-500">
+            <div className="flex items-center justify-between">
+              <h2 className="text-3xl font-black text-white">Your Studio</h2>
+              <Button onClick={() => setView('home')} icon={Plus}>New Story</Button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {projects.length > 0 ? projects.map(proj => (
+                <div key={proj.id} className="bg-slate-900 border border-white/5 rounded-3xl p-6 hover:border-indigo-500/50 transition-all group relative overflow-hidden">
+                  <div className="absolute top-0 right-0 p-4 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <button 
+                      onClick={async () => {
+                        await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'projects', proj.id));
+                      }}
+                      className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition-colors"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                  
+                  <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 flex items-center justify-center mb-4 text-indigo-400">
+                    <Music size={24} />
+                  </div>
+                  
+                  <h3 className="text-lg font-bold text-white mb-1 group-hover:text-indigo-400 transition-colors truncate">
+                    {proj.title}
+                  </h3>
+                  <p className="text-xs text-slate-500 mb-6">
+                    Last edited {new Date(proj.updatedAt).toLocaleDateString()} • {proj.characters.length} characters
+                  </p>
+
+                  <div className="flex items-center gap-2">
+                    <button 
+                      onClick={() => {
+                        setScript(proj.script);
+                        setCharacters(proj.characters);
+                        setDialogueBlocks(proj.dialogueBlocks);
+                        setView('editor');
+                      }}
+                      className="flex-1 py-2 rounded-xl bg-slate-800 text-white font-bold text-xs hover:bg-slate-700 transition-colors"
+                    >
+                      Open Project
+                    </button>
+                  </div>
+                </div>
+              )) : (
+                <div className="col-span-full py-20 text-center border-2 border-dashed border-white/5 rounded-3xl">
+                  <div className="w-16 h-16 bg-white/5 rounded-full flex items-center justify-center mx-auto mb-4 text-slate-500">
+                    <FileText size={32} />
+                  </div>
+                  <h3 className="text-white font-bold mb-2">No projects yet</h3>
+                  <p className="text-slate-500 text-sm mb-6">Create your first cinematic voice story now.</p>
+                  <Button onClick={() => setView('home')} variant="outline">Start Creating</Button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </main>
+
+      <footer className="mt-24 border-t border-white/5 bg-slate-900/20 py-12 px-6">
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-8">
+          <div className="flex items-center gap-2">
+            <Mic className="text-indigo-500" size={24} />
+            <span className="font-bold text-white">Many Voice AI</span>
+          </div>
+          <div className="flex gap-8 text-xs font-bold text-slate-500 uppercase tracking-widest">
+            <button className="hover:text-indigo-400 transition-colors">Privacy Policy</button>
+            <button className="hover:text-indigo-400 transition-colors">Terms of Service</button>
+            <button className="hover:text-indigo-400 transition-colors">Contact Support</button>
+          </div>
+          <p className="text-xs text-slate-600">© 2025 Many Voice AI. Cinematic storytelling powered by Advanced AI.</p>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+```
